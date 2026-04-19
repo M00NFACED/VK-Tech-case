@@ -3,6 +3,7 @@ import os
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from typing import Any
+import asyncio
 
 import httpx
 from fastembed import SparseTextEmbedding
@@ -14,7 +15,6 @@ from qdrant_client import AsyncQdrantClient, models
 
 EMBEDDINGS_DENSE_MODEL = "Qwen/Qwen3-Embedding-0.6B"
 
-# Ваш сервис должен считывать эти переменные из окружения (env), так как проверяющая система управляет ими
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8003"))
 
@@ -29,12 +29,8 @@ OPEN_API_LOGIN = os.getenv("OPEN_API_LOGIN")
 OPEN_API_PASSWORD = os.getenv("OPEN_API_PASSWORD")
 QDRANT_URL = os.getenv("QDRANT_URL")
 QDRANT_COLLECTION_NAME = os.getenv("QDRANT_COLLECTION_NAME", "evaluation")
-REQUIRED_ENV_VARS = [
-    "EMBEDDINGS_DENSE_URL",
-    "RERANKER_URL",
-    "QDRANT_URL",
-]
- 
+REQUIRED_ENV_VARS = ["EMBEDDINGS_DENSE_URL", "RERANKER_URL", "QDRANT_URL"]
+
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("search-service")
 
@@ -42,18 +38,11 @@ logger = logging.getLogger("search-service")
 def validate_required_env() -> None:
     if bool(OPEN_API_LOGIN) != bool(OPEN_API_PASSWORD):
         raise RuntimeError("OPEN_API_LOGIN and OPEN_API_PASSWORD must be set together")
-
     if not API_KEY and not (OPEN_API_LOGIN and OPEN_API_PASSWORD):
         raise RuntimeError("Either API_KEY or OPEN_API_LOGIN and OPEN_API_PASSWORD must be set")
-
-    missing_env_vars = [
-        name for name in REQUIRED_ENV_VARS if os.getenv(name) is None or os.getenv(name) == ""
-    ]
-    if not missing_env_vars:
-        return
-
-    logger.error("Empty required env vars: %s", ", ".join(missing_env_vars))
-    raise RuntimeError(f"Empty required env vars: {', '.join(missing_env_vars)}")
+    missing = [n for n in REQUIRED_ENV_VARS if not os.getenv(n)]
+    if missing:
+        raise RuntimeError(f"Empty required env vars: {', '.join(missing)}")
 
 
 validate_required_env()
@@ -62,18 +51,14 @@ validate_required_env()
 def get_upstream_request_kwargs() -> dict[str, Any]:
     headers = {"Content-Type": "application/json"}
     kwargs: dict[str, Any] = {"headers": headers}
-
     if OPEN_API_LOGIN and OPEN_API_PASSWORD:
         kwargs["auth"] = (OPEN_API_LOGIN, OPEN_API_PASSWORD)
         return kwargs
-
     if API_KEY:
         headers["Authorization"] = f"Bearer {API_KEY}"
-
     return kwargs
 
 
-# Модель данных, которую мы предоставляем и рассчитываем получать от вас
 class DateRange(BaseModel):
     from_: str = Field(alias="from")
     to: str
@@ -126,25 +111,6 @@ class SparseVector(BaseModel):
     values: list[float] = Field(default_factory=list)
 
 
-class SparseEmbeddingResponse(BaseModel):
-    vectors: list[SparseVector]
-
-# Метадата чанков в Qdrant'e, по которой вы можете фильтровать
-class ChunkMetadata(BaseModel):
-    chat_name: str
-    chat_type: str # channel, group, private, thread
-    chat_id: str
-    chat_sn: str
-    thread_sn: str | None = None
-    message_ids: list[str]
-    start: str
-    end: str
-    participants: list[str] = Field(default_factory=list)
-    mentions: list[str] = Field(default_factory=list)
-    contains_forward: bool = False
-    contains_quote: bool = False
-
-
 @lru_cache(maxsize=1)
 def get_sparse_model() -> SparseTextEmbedding:
     logger.info("Loading local sparse model %s", SPARSE_MODEL_NAME)
@@ -153,11 +119,8 @@ def get_sparse_model() -> SparseTextEmbedding:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.http = httpx.AsyncClient()
-    app.state.qdrant = AsyncQdrantClient(
-        url=QDRANT_URL,
-        api_key=API_KEY,
-    )
+    app.state.http = httpx.AsyncClient(timeout=45.0)
+    app.state.qdrant = AsyncQdrantClient(url=QDRANT_URL, api_key=API_KEY)
     try:
         yield
     finally:
@@ -167,51 +130,159 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Search Service", version="0.1.0", lifespan=lifespan)
 
+# Параметры поиска
+DENSE_PREFETCH_K = 20
+SPARSE_PREFETCH_K = 40
+RETRIEVE_K = 30
+RERANK_TOP = 20   # сколько отдаём на реранк
+MAX_DENSE_QUERIES = 4  # hyde[0..2] + search_text
 
-# Внутри шаблона dense и rerank берутся из внешних HTTP endpoint'ов,
-# которые предоставляет проверяющая система.
-# Текущий код ниже — минимальный пример search pipeline.
-DENSE_PREFETCH_K = 10
-SPRASE_PREFETCH_K = 30
-RETRIEVE_K = 20
-RERANK_LIMIT = 10
 
-async def embed_dense(client: httpx.AsyncClient, text: str) -> list[float]:
-    # Dense endpoint ожидает OpenAI-compatible body с input как списком строк.
+async def embed_dense_batch(client: httpx.AsyncClient, texts: list[str]) -> list[list[float]]:
+    """Один HTTP-запрос на весь батч текстов."""
     response = await client.post(
         EMBEDDINGS_DENSE_URL,
         **get_upstream_request_kwargs(),
         json={
             "model": os.getenv("EMBEDDINGS_DENSE_MODEL", EMBEDDINGS_DENSE_MODEL),
-            "input": [text],
+            "input": texts,
         },
     )
     response.raise_for_status()
-
     payload = DenseEmbeddingResponse.model_validate(response.json())
-    if not payload.data:
-        raise ValueError("Dense embedding response is empty")
-
-    return payload.data[0].embedding
+    sorted_data = sorted(payload.data, key=lambda x: x.index)
+    return [item.embedding for item in sorted_data]
 
 
-async def embed_sparse(text: str) -> SparseVector:
-    vectors = list(get_sparse_model().embed([text]))
-    if not vectors:
-        raise ValueError("Sparse embedding response is empty")
+def embed_sparse_sync(texts: list[str]) -> list[SparseVector]:
+    model = get_sparse_model()
+    result = []
+    for item in model.embed(texts):
+        result.append(SparseVector(
+            indices=[int(i) for i in item.indices.tolist()],
+            values=[float(v) for v in item.values.tolist()],
+        ))
+    return result
 
-    item = vectors[0]
-    return SparseVector(
-        indices=[int(index) for index in item.indices.tolist()],
-        values=[float(value) for value in item.values.tolist()],
-    )
+
+def build_dense_queries(question: Question) -> list[str]:
+    """
+    Строим запросы для dense-поиска.
+    
+    Порядок приоритетов:
+    1. search_text — уже оптимизирован для retrieval
+    2. hyde[] — гипотетические документы, семантически близки к чанкам
+    3. variants[0] — переформулировка вопроса
+    
+    Берём до MAX_DENSE_QUERIES — баланс между полнотой и rate limit.
+    """
+    queries: list[str] = []
+    seen: set[str] = set()
+
+    def add(text: str) -> None:
+        t = text.strip()
+        if t and t not in seen:
+            seen.add(t)
+            queries.append(t)
+
+    # Основной
+    add(question.search_text or question.text)
+
+    # Все HyDE-варианты (это главное улучшение vs v1)
+    if question.hyde:
+        for h in question.hyde:
+            add(h)
+            if len(queries) >= MAX_DENSE_QUERIES:
+                break
+
+    # Первый вариант переформулировки если ещё есть место
+    if len(queries) < MAX_DENSE_QUERIES and question.variants:
+        add(question.variants[0])
+
+    return queries[:MAX_DENSE_QUERIES]
 
 
-async def qdrant_search(
+def build_sparse_query(question: Question) -> str:
+    """
+    Для BM25: keyword-heavy строка.
+    Объединяем search_text + keywords + entities.
+    """
+    parts: list[str] = []
+
+    primary = question.search_text.strip() or question.text.strip()
+    if primary:
+        parts.append(primary)
+
+    if question.keywords:
+        parts.extend(question.keywords)
+
+    if question.entities:
+        for field in (
+            question.entities.people,
+            question.entities.emails,
+            question.entities.names,
+            question.entities.documents,
+        ):
+            if field:
+                parts.extend(field)
+
+    return " ".join(parts)
+
+
+def build_date_filter(question: Question) -> models.Filter | None:
+    """
+    Если в вопросе есть date_range — добавляем фильтр по payload.
+    Поле 'start' в ChunkMetadata хранит ISO-дату первого сообщения чанка.
+    
+    Фильтр мягкий: ищем чанки, которые начались ДО конца диапазона
+    и закончились ПОСЛЕ начала диапазона.
+    """
+    if not question.date_range:
+        return None
+
+    try:
+        date_from = question.date_range.from_
+        date_to = question.date_range.to
+
+        conditions = []
+
+        if date_from:
+            # end >= date_from
+            conditions.append(
+                models.FieldCondition(
+                    key="metadata.end",
+                    range=models.DatetimeRange(gte=date_from),
+                )
+            )
+        if date_to:
+            # start <= date_to
+            conditions.append(
+                models.FieldCondition(
+                    key="metadata.start",
+                    range=models.DatetimeRange(lte=date_to),
+                )
+            )
+
+        if not conditions:
+            return None
+
+        return models.Filter(must=conditions)
+
+    except Exception as e:
+        logger.warning("Failed to build date filter: %s", e)
+        return None
+
+
+async def qdrant_search_single(
     client: AsyncQdrantClient,
     dense_vector: list[float],
     sparse_vector: SparseVector,
-) -> Any | None:
+    query_filter: models.Filter | None = None,
+) -> list[Any]:
+    kwargs: dict[str, Any] = {}
+    if query_filter:
+        kwargs["query_filter"] = query_filter
+
     response = await client.query_points(
         collection_name=QDRANT_COLLECTION_NAME,
         prefetch=[
@@ -226,26 +297,39 @@ async def qdrant_search(
                     values=sparse_vector.values,
                 ),
                 using=QDRANT_SPARSE_VECTOR_NAME,
-                limit=SPRASE_PREFETCH_K,
+                limit=SPARSE_PREFETCH_K,
             ),
         ],
         query=models.FusionQuery(fusion=models.Fusion.RRF),
         limit=RETRIEVE_K,
         with_payload=True,
+        **kwargs,
     )
+    return response.points or []
 
-    if not response.points:
-        return None
 
-    return response.points
+def merge_points_rrf(point_lists: list[list[Any]], k: int = 60) -> list[Any]:
+    """
+    Reciprocal Rank Fusion: объединяем результаты нескольких поисков.
+    Чанк, который высоко в нескольких списках, получает высокий суммарный score.
+    """
+    scores: dict[str, float] = {}
+    point_by_id: dict[str, Any] = {}
+
+    for ranked_list in point_lists:
+        for rank, point in enumerate(ranked_list):
+            pid = str(point.id)
+            scores[pid] = scores.get(pid, 0.0) + 1.0 / (k + rank + 1)
+            point_by_id[pid] = point
+
+    sorted_ids = sorted(scores, key=lambda pid: scores[pid], reverse=True)
+    return [point_by_id[pid] for pid in sorted_ids]
 
 
 def extract_message_ids(point: Any) -> list[str]:
     payload = point.payload or {}
     metadata = payload.get("metadata") or {}
-    message_ids = metadata.get("message_ids") or []
-
-    return [str(message_id) for message_id in message_ids]
+    return [str(mid) for mid in (metadata.get("message_ids") or [])]
 
 
 async def get_rerank_scores(
@@ -255,8 +339,6 @@ async def get_rerank_scores(
 ) -> list[float]:
     if not targets:
         return []
-
-    # Rerank endpoint возвращает score для пары query -> candidate text.
     response = await client.post(
         RERANKER_URL,
         **get_upstream_request_kwargs(),
@@ -268,11 +350,8 @@ async def get_rerank_scores(
         },
     )
     response.raise_for_status()
-
-    payload = response.json()
-    data = payload.get("data") or []
-
-    return [float(sample["score"]) for sample in data]
+    data = response.json().get("data") or []
+    return [float(s["score"]) for s in data]
 
 
 async def rerank_points(
@@ -280,23 +359,18 @@ async def rerank_points(
     query: str,
     points: list[Any],
 ) -> list[Any]:
-    rerank_candidates = points[:10]
-    rerank_targets = [point.payload.get("page_content") for point in rerank_candidates]
-    scores = await get_rerank_scores(client, query, rerank_targets)
-
-    reranked_candidates = [
-        point
-        for _, point in sorted(
-            zip(scores, rerank_candidates, strict=True),
-            key=lambda item: item[0],
+    candidates = points[:RERANK_TOP]
+    targets = [p.payload.get("page_content", "") for p in candidates]
+    scores = await get_rerank_scores(client, query, targets)
+    return [
+        p for _, p in sorted(
+            zip(scores, candidates, strict=True),
+            key=lambda x: x[0],
             reverse=True,
         )
     ]
 
-    return reranked_candidates
 
-
-# Ваш сервис должен имплементировать оба этих метода
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -304,54 +378,97 @@ async def health() -> dict[str, str]:
 
 @app.post("/search", response_model=SearchAPIResponse)
 async def search(payload: SearchAPIRequest) -> SearchAPIResponse:
-    query = payload.question.text.strip()
-    if not query:
+    question = payload.question
+    if not question.text.strip():
         raise HTTPException(status_code=400, detail="question.text is required")
 
     client: httpx.AsyncClient = app.state.http
     qdrant: AsyncQdrantClient = app.state.qdrant
 
-    dense_vector = await embed_dense(client, query)
-    sparse_vector = await embed_sparse(query)
-    best_points = await qdrant_search(qdrant, dense_vector, sparse_vector)
+    # 1. Строим тексты запросов
+    dense_query_texts = build_dense_queries(question)
+    sparse_query_text = build_sparse_query(question)
 
-    if best_points is None:
+    logger.info("Dense queries (%d): %s", len(dense_query_texts), dense_query_texts[:2])
+
+    # 2. Эмбеддинги — батч (один HTTP запрос)
+    try:
+        dense_vectors = await embed_dense_batch(client, dense_query_texts)
+    except Exception as e:
+        logger.error("Dense embedding failed: %s", e)
         return SearchAPIResponse(results=[])
 
-    best_points = await rerank_points(client, query, list(best_points))
+    # Sparse — локально, без HTTP
+    sparse_vectors = await asyncio.to_thread(embed_sparse_sync, [sparse_query_text])
+    sparse_vec = sparse_vectors[0]
 
-    message_ids: list[str] = [] 
-    for point in best_points:
-        message_ids += extract_message_ids(point)
+    # 3. Фильтр по дате (если есть)
+    date_filter = build_date_filter(question)
+    if date_filter:
+        logger.info("Applying date filter: %s", question.date_range)
 
-    return SearchAPIResponse(
-        results=[SearchAPIItem(message_ids=message_ids)]
-    )
+    # 4. Параллельный поиск по всем dense-запросам
+    tasks = [
+        qdrant_search_single(qdrant, dvec, sparse_vec, date_filter)
+        for dvec in dense_vectors
+    ]
+
+    # Если с фильтром нет результатов — делаем повторный поиск без фильтра
+    all_results_raw = await asyncio.gather(*tasks, return_exceptions=True)
+    valid_results: list[list[Any]] = []
+    for r in all_results_raw:
+        if isinstance(r, Exception):
+            logger.warning("Search task failed: %s", r)
+        elif r:
+            valid_results.append(r)
+
+    # Fallback: повторяем без date_filter если ничего не нашли
+    if not valid_results and date_filter:
+        logger.info("Date filter returned no results, retrying without filter")
+        tasks_no_filter = [
+            qdrant_search_single(qdrant, dvec, sparse_vec, None)
+            for dvec in dense_vectors
+        ]
+        fallback_results = await asyncio.gather(*tasks_no_filter, return_exceptions=True)
+        for r in fallback_results:
+            if not isinstance(r, Exception) and r:
+                valid_results.append(r)
+
+    if not valid_results:
+        return SearchAPIResponse(results=[])
+
+    # 5. RRF-слияние результатов всех запросов
+    merged = merge_points_rrf(valid_results)
+
+    # 6. Реранк по оригинальному вопросу
+    rerank_query = question.search_text.strip() or question.text.strip()
+    reranked = await rerank_points(client, rerank_query, merged)
+
+    # 7. Собираем message_ids с дедупликацией
+    seen: set[str] = set()
+    message_ids: list[str] = []
+    for point in reranked:
+        for mid in extract_message_ids(point):
+            if mid not in seen:
+                seen.add(mid)
+                message_ids.append(mid)
+
+    return SearchAPIResponse(results=[SearchAPIItem(message_ids=message_ids)])
 
 
 @app.exception_handler(Exception)
 async def exception_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.exception(exc)
-    detail = str(exc) or repr(exc)
-
     if isinstance(exc, RequestValidationError):
         return JSONResponse(status_code=422, content={"detail": exc.errors()})
-
     if isinstance(exc, HTTPException):
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
-
-    return JSONResponse(status_code=500, content={"detail": detail})
+    return JSONResponse(status_code=500, content={"detail": str(exc)})
 
 
 def main() -> None:
     import uvicorn
-
-    uvicorn.run(
-        "main:app",
-        host=HOST,
-        port=PORT,
-        reload=False,
-    )
+    uvicorn.run("main:app", host=HOST, port=PORT, reload=False)
 
 
 if __name__ == "__main__":

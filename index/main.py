@@ -3,14 +3,14 @@ import os
 from functools import lru_cache
 from typing import Any
 import asyncio
-import hashlib
+import datetime
+from collections import defaultdict
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-# Ваш сервис должен считывать эти переменные из окружения (env), так как проверяющая система управляет ими
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8004"))
 
@@ -18,12 +18,11 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("index-service")
 
 
-# Модель данных, которую мы предоставляем и рассчитываем получать от вас
 class Chat(BaseModel):
     id: str
     name: str
     sn: str
-    type: str  # group, channel, private
+    type: str
     is_public: bool | None = None
     members_count: int | None = None
     members: list[dict[str, Any]] | None = None
@@ -55,10 +54,6 @@ class IndexAPIRequest(BaseModel):
     data: ChatData
 
 
-# dense_content будет передан в dense embedding модель для построения семантического вектора.
-# sparse_content будет передан в sparse модель для построения разреженного индекса "по словам".
-# Можно оставить dense_content и sparse_content равными page_content,
-# а можно формировать для них разные версии текста.
 class IndexAPIItem(BaseModel):
     page_content: str
     dense_content: str
@@ -85,111 +80,240 @@ class SparseEmbeddingResponse(BaseModel):
 
 app = FastAPI(title="Index Service", version="0.1.0")
 
-# Ваша внутренняя логика построения чанков. Можете делать всё, что посчитаете нужным.
-# Текущий код – минимальный пример
-
 CHUNK_SIZE = 512
 OVERLAP_SIZE = 256
 SPARSE_MODEL_NAME = "Qdrant/bm25"
 FASTEMBED_CACHE_PATH = "/models/fastembed"
+UVICORN_WORKERS = 8
 
-# Важная переманная, которая позволяет вычислять sparse вектор в несколько ядер. Не рекомендуется изменять.
-UVICORN_WORKERS=8
 
-def render_message(message: Message) -> str:
-    text = ""
+def format_timestamp(unix_time: int) -> str:
+    try:
+        dt = datetime.datetime.utcfromtimestamp(unix_time)
+        return dt.strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
+def render_message(message: Message, chat_name: str = "") -> str:
+    """
+    Рендерит сообщение для dense-индекса.
+    Добавляет: имя чата, timestamp, отправитель, mentions, тип (forward/quote).
+    """
+    if message.is_hidden or message.is_system:
+        return ""
+
+    lines: list[str] = []
+
+    # Заголовок: чат + время + отправитель
+    timestamp = format_timestamp(message.time)
+    header_parts = []
+    if chat_name:
+        header_parts.append(f"[{chat_name}]")
+    header_parts.append(f"[{timestamp}]")
+    header_parts.append(f"{message.sender_id}:")
+    lines.append(" ".join(header_parts))
+
+    # Упоминания — важны для поиска по людям
+    if message.mentions:
+        lines.append(f"Упоминает: {', '.join(message.mentions)}")
+
+    # Основной текст
+    if message.text:
+        lines.append(message.text)
+
+    # Parts с типами
+    if message.parts:
+        for part in message.parts:
+            p_text = part.get("text")
+            p_type = part.get("mediaType", "")
+            if isinstance(p_text, str) and p_text:
+                if p_type == "forward":
+                    lines.append(f"[Переслано]: {p_text}")
+                elif p_type == "quote":
+                    lines.append(f"[Цитата]: {p_text}")
+                else:
+                    lines.append(p_text)
+
+    return "\n".join(lines)
+
+
+def render_sparse_message(message: Message) -> str:
+    """
+    Для BM25: плоский keyword-heavy текст.
+    Sender, mentions, текст — без форматирования.
+    """
+    if message.is_hidden or message.is_system:
+        return ""
+
+    parts: list[str] = [message.sender_id]
+
+    if message.mentions:
+        parts.extend(message.mentions)
 
     if message.text:
-        text += message.text
+        parts.append(message.text)
 
     if message.parts:
-        parts_text: list[str] = []
         for part in message.parts:
-            # parts различаются по своему типу, см. README.md
-            part_text = part.get("text")
-            if isinstance(part_text, str) and part_text:
-                parts_text.append(part_text)
-        if parts_text:
-            text += "\n".join(parts_text)
+            p_text = part.get("text")
+            if isinstance(p_text, str) and p_text:
+                parts.append(p_text)
 
-    return text
+    return " ".join(parts)
+
+
+def group_messages_by_thread(
+    messages: list[Message],
+) -> list[list[Message]]:
+    """
+    Группирует сообщения по thread_sn.
+    Сообщения без треда идут в свою группу (None).
+    Порядок групп сохраняется по первому вхождению.
+    
+    Идея: сообщения одного треда семантически связаны,
+    их не нужно разрезать границей чанка.
+    """
+    # Сохраняем порядок групп
+    group_order: list[str | None] = []
+    groups: dict[str | None, list[Message]] = defaultdict(list)
+
+    for msg in messages:
+        key = msg.thread_sn  # None для сообщений без треда
+        if key not in groups:
+            group_order.append(key)
+        groups[key].append(msg)
+
+    return [groups[key] for key in group_order]
+
+
+def build_text_and_ranges(
+    messages: list[Message],
+    chat_name: str = "",
+    renderer=None,
+) -> tuple[str, list[tuple[int, int, str]]]:
+    if renderer is None:
+        renderer = render_message
+
+    text_parts: list[str] = []
+    message_ranges: list[tuple[int, int, str]] = []
+    position = 0
+
+    for index, message in enumerate(messages):
+        if renderer == render_message:
+            text = renderer(message, chat_name)
+        else:
+            text = renderer(message)
+
+        if not text:
+            continue
+
+        if index > 0 and text_parts:
+            text_parts.append("\n")
+            position += 1
+
+        start = position
+        text_parts.append(text)
+        position += len(text)
+        message_ranges.append((start, position, message.id))
+
+    return "".join(text_parts), message_ranges
+
+
+def slice_tail(text: str, tail_size: int) -> str:
+    if tail_size <= 0:
+        return ""
+    return text[max(0, len(text) - tail_size):]
+
+
+def chunk_message_group(
+    messages: list[Message],
+    chat_name: str,
+    previous_dense: str,
+    previous_sparse: str,
+) -> tuple[list[IndexAPIItem], str, str]:
+    """
+    Нарезает одну группу сообщений (тред или основной чат) на чанки.
+    Возвращает чанки и обновлённые хвосты overlap для следующего вызова.
+    """
+    result: list[IndexAPIItem] = []
+
+    dense_text, dense_ranges = build_text_and_ranges(messages, chat_name, render_message)
+    sparse_text, _ = build_text_and_ranges(messages, "", render_sparse_message)
+
+    if not dense_text:
+        return result, previous_dense, previous_sparse
+
+    for start in range(0, len(dense_text), CHUNK_SIZE):
+        chunk_dense_body = dense_text[start: start + CHUNK_SIZE]
+        if not chunk_dense_body:
+            continue
+
+        # Sparse нарезаем пропорционально
+        ratio = len(sparse_text) / max(len(dense_text), 1)
+        s_start = int(start * ratio)
+        s_end = int((start + CHUNK_SIZE) * ratio)
+        chunk_sparse_body = sparse_text[s_start:s_end]
+
+        # Какие message_ids в этом чанке
+        chunk_ids = [
+            mid
+            for ms, me, mid in dense_ranges
+            if me > start and ms < start + len(chunk_dense_body)
+        ]
+
+        chunk_dense = (previous_dense + "\n" if previous_dense else "") + chunk_dense_body
+        chunk_sparse = (previous_sparse + "\n" if previous_sparse else "") + chunk_sparse_body
+
+        result.append(IndexAPIItem(
+            page_content=chunk_dense,
+            dense_content=chunk_dense,
+            sparse_content=chunk_sparse,
+            message_ids=chunk_ids,
+        ))
+
+        previous_dense = slice_tail(chunk_dense, OVERLAP_SIZE)
+        previous_sparse = slice_tail(chunk_sparse, OVERLAP_SIZE)
+
+    return result, previous_dense, previous_sparse
 
 
 def build_chunks(
     overlap_messages: list[Message],
     new_messages: list[Message],
+    chat: Chat | None = None,
 ) -> list[IndexAPIItem]:
+    """
+    Thread-aware chunking:
+    1. Группируем new_messages по thread_sn
+    2. Каждый тред нарезаем независимо (не разрываем разговор)
+    3. Overlap используем только как хвост для первой группы
+    
+    Почему это лучше: вопросы часто задаются про конкретный тред
+    ("что обсуждали про X"), а baseline разрезает треды произвольно.
+    """
     result: list[IndexAPIItem] = []
+    chat_name = chat.name if chat else ""
 
-    def build_text_and_ranges(messages: list[Message]) -> tuple[str, list[tuple[int, int, str]]]:
-        text_parts: list[str] = []
-        message_ranges: list[tuple[int, int, str]] = []
-        position = 0
+    # Хвост из overlap для первого чанка
+    overlap_dense, _ = build_text_and_ranges(overlap_messages, chat_name, render_message)
+    overlap_sparse, _ = build_text_and_ranges(overlap_messages, "", render_sparse_message)
 
-        for index, message in enumerate(messages):
-            text = render_message(message)
-            if not text:
-                continue
+    prev_dense = slice_tail(overlap_dense, OVERLAP_SIZE)
+    prev_sparse = slice_tail(overlap_sparse, OVERLAP_SIZE)
 
-            if index > 0 and text_parts:
-                text_parts.append("\n")
-                position += 1
+    # Группируем new_messages по тредам
+    thread_groups = group_messages_by_thread(new_messages)
 
-            start = position
-            text_parts.append(text)
-            position += len(text)
-            message_ranges.append((start, position, message.id))
-
-        return "".join(text_parts), message_ranges
-
-    def slice_tail(
-        text: str,
-        tail_size: int,
-    ) -> str:
-        if tail_size <= 0:
-            return ""
-
-        tail_start = max(0, len(text) - tail_size)
-        return text[tail_start:]
-
-    overlap_text, overlap_message_ranges = build_text_and_ranges(overlap_messages)
-    previous_chunk_text = slice_tail(overlap_text, OVERLAP_SIZE)
-
-    new_text, new_message_ranges = build_text_and_ranges(new_messages)
-
-    for start in range(0, len(new_text), CHUNK_SIZE):
-        chunk_body = new_text[start : start + CHUNK_SIZE]
-        if not chunk_body:
-            continue
-
-        chunk_body_ranges = [
-            (
-                max(message_start, start) - start,
-                min(message_end, start + len(chunk_body)) - start,
-                message_id,
-            )
-            for message_start, message_end, message_id in new_message_ranges
-            if message_end > start and message_start < start + len(chunk_body)
-        ]
-        chunk_overlap = previous_chunk_text
-        chunk_text = chunk_overlap
-        if chunk_text and chunk_body:
-            chunk_text += "\n"
-        chunk_text += chunk_body
-
-        result.append(
-            IndexAPIItem(
-                page_content=chunk_text,
-                dense_content=chunk_text,
-                sparse_content=chunk_text,
-                message_ids=[message_id for _, _, message_id in chunk_body_ranges],
-            )
+    for group in thread_groups:
+        chunks, prev_dense, prev_sparse = chunk_message_group(
+            group, chat_name, prev_dense, prev_sparse
         )
-        previous_chunk_text = slice_tail(chunk_text, OVERLAP_SIZE)
+        result.extend(chunks)
 
     return result
 
-# Ваш сервис должен имплементировать оба этих метода
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -201,6 +325,7 @@ async def index(payload: IndexAPIRequest) -> IndexAPIResponse:
         results=build_chunks(
             payload.data.overlap_messages,
             payload.data.new_messages,
+            payload.data.chat,
         )
     )
 
@@ -208,59 +333,38 @@ async def index(payload: IndexAPIRequest) -> IndexAPIResponse:
 @lru_cache(maxsize=1)
 def get_sparse_model():
     from fastembed import SparseTextEmbedding
-
-    # можете делать любой вектор, который будет совместим с вашим поиском в Qdrant
-    # помните об ограничении времени выполнения вашей работы в тестирующей системе
-    logger.info(
-        "Loading sparse model %s from cache %s",
-        SPARSE_MODEL_NAME,
-        FASTEMBED_CACHE_PATH,
-    )
+    logger.info("Loading sparse model %s from cache %s", SPARSE_MODEL_NAME, FASTEMBED_CACHE_PATH)
     return SparseTextEmbedding(model_name=SPARSE_MODEL_NAME)
 
 
-def embed_sparse_texts(texts: list[str]) -> list[SparseVector]:
+def embed_sparse_texts(texts: list[str]) -> list[dict]:
     model = get_sparse_model()
-    vectors: list[dict[str, list[int] | list[float]]] = []
-
+    vectors = []
     for item in model.embed(texts):
-        vectors.append(
-            {
-                "indices": item.indices.tolist(),
-                "values": item.values.tolist(),
-            }
-        )
-
+        vectors.append({
+            "indices": item.indices.tolist(),
+            "values": item.values.tolist(),
+        })
     return vectors
 
 
 @app.post("/sparse_embedding")
 async def sparse_embedding(payload: SparseEmbeddingRequest) -> dict[str, Any]:
-    # Проверяющая система вызывает этот endpoint при создании коллекции
     vectors = await asyncio.to_thread(embed_sparse_texts, payload.texts)
     return {"vectors": vectors}
 
-# красивая обработка ошибок
+
 @app.exception_handler(Exception)
 async def exception_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.exception(exc)
-
     if isinstance(exc, RequestValidationError):
         return JSONResponse(status_code=422, content={"detail": exc.errors()})
-
     return JSONResponse(status_code=500, content={"detail": str(exc)})
 
 
 def main() -> None:
     import uvicorn
-
-    uvicorn.run(
-        "main:app",
-        host=HOST,
-        port=PORT,
-        reload=False,
-        workers=UVICORN_WORKERS,
-    )
+    uvicorn.run("main:app", host=HOST, port=PORT, reload=False, workers=UVICORN_WORKERS)
 
 
 if __name__ == "__main__":
